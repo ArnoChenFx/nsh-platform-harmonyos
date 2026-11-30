@@ -29,16 +29,17 @@ impl Node {
     pub(crate) fn compute_drawing_bounds(&self, style: &nsh_core::ViewStyle) -> [i32; 4] {
         let frame = self.frame.get();
         let scale = self.scale.get();
+        let bounds = self.pixel_bounds();
         if has_non_native_outer_shadow(style, scale) {
-            let b = PaintBounds::shadows(style, frame.width, frame.height, scale);
+            let b = PaintBounds::shadows_for_box(
+                style,
+                frame.width,
+                frame.height,
+                (bounds.width, bounds.height),
+            );
             [b.x, b.y, b.width, b.height]
         } else {
-            [
-                0,
-                0,
-                (frame.width * scale).round() as i32,
-                (frame.height * scale).round() as i32,
-            ]
+            [0, 0, bounds.width, bounds.height]
         }
     }
 
@@ -82,13 +83,13 @@ impl Node {
             paint.invalidate()?;
         }
         if let Some(paint) = self.outlined.borrow().as_ref() {
-            let frame = self.frame.get();
+            let bounds = self.pixel_bounds();
             let pad = (self.applied.get().ink_outset * self.scale.get()).ceil() as i32;
             paint.bounds([
                 -pad,
                 -pad,
-                (frame.width * self.scale.get()).ceil() as i32 + pad * 2,
-                (frame.height * self.scale.get()).ceil() as i32 + pad * 2,
+                bounds.width.max(0) + pad * 2,
+                bounds.height.max(0) + pad * 2,
             ])?;
             paint.invalidate()?;
         }

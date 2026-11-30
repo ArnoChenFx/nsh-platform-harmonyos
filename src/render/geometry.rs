@@ -169,6 +169,160 @@ pub(crate) fn local_point(matrix: &[f64; 16], point: (f32, f32)) -> Option<(f32,
         .then_some((x as f32, y as f32))
 }
 
+/// Physical pixel rectangle in parent-local coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PixelRect {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+}
+
+/// Snaps a logical `vp` rectangle to physical pixels by rounding its four
+/// parent-local edges (`left`, `top`, `right`, `bottom`) rather than rounding
+/// origin and size independently. Shared edges between adjacent siblings or a
+/// `1vp`-inset padding box therefore map to the exact same physical pixel on
+/// fractional desktop densities (`1.25x`, `1.5x`, `1.75x`).
+#[allow(dead_code)]
+pub(crate) fn snap_rect(rect: Rect, scale: f32) -> PixelRect {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let x0 = if rect.x.is_finite() { rect.x } else { 0.0 };
+    let y0 = if rect.y.is_finite() { rect.y } else { 0.0 };
+    let w = if rect.width.is_finite() {
+        rect.width.max(0.0)
+    } else {
+        0.0
+    };
+    let h = if rect.height.is_finite() {
+        rect.height.max(0.0)
+    } else {
+        0.0
+    };
+    let left = (x0 * scale).round() as i32;
+    let top = (y0 * scale).round() as i32;
+    let right = ((x0 + w) * scale).round() as i32;
+    let bottom = ((y0 + h) * scale).round() as i32;
+    PixelRect {
+        x: left,
+        y: top,
+        width: (right - left).max(0),
+        height: (bottom - top).max(0),
+    }
+}
+
+/// Clamps corner radii `[top_left, top_right, bottom_left, bottom_right]` in
+/// `vp` so circular/pill radii (`>= min(width, height) / 2`, such as `999.0` or
+/// `rounded_full()`'s `9999.0`) resolve to the pixel-snapped half-short-side
+/// rather than reaching ArkUI unclamped.
+#[allow(dead_code)]
+pub(crate) fn clamp_border_radii(
+    mut radii: [f32; 4],
+    size: Size,
+    snapped_px: Option<(i32, i32)>,
+    scale: f32,
+) -> [f32; 4] {
+    for r in &mut radii {
+        if !r.is_finite() || *r < 0.0 {
+            *r = 0.0;
+        }
+    }
+    if size.width > 0.0 && size.height > 0.0 {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let short = size.width.min(size.height);
+        let half = short * 0.5;
+        let short_px = snapped_px
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map_or_else(|| (short * scale).round(), |(w, h)| w.min(h) as f32);
+        let snapped_half = (short_px * 0.5) / scale;
+        for r in &mut radii {
+            if *r >= half - 1e-4 {
+                *r = snapped_half;
+            }
+        }
+    }
+    radii
+}
+
+/// Snaps an `ImageView`'s fitted child rectangle into the owner's physical
+/// pixel box `owner_px`, guaranteeing that any axis logically covering the
+/// container (`[0..container]`) spans `[0..owner_px]` with zero `1px` edge
+/// shortfall on fractional DPI.
+#[allow(dead_code)]
+pub(crate) fn snap_image_rect(
+    fitted: Option<Rect>,
+    container: Size,
+    owner_px: (i32, i32),
+    scale: f32,
+) -> PixelRect {
+    let owner_w = owner_px.0.max(0);
+    let owner_h = owner_px.1.max(0);
+    let Some(rect) = fitted else {
+        return PixelRect {
+            x: 0,
+            y: 0,
+            width: owner_w,
+            height: owner_h,
+        };
+    };
+    if !container.width.is_finite()
+        || !container.height.is_finite()
+        || container.width <= 0.0
+        || container.height <= 0.0
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return PixelRect::default();
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let sx = if owner_w > 0 {
+        owner_w as f32 / container.width
+    } else {
+        scale
+    };
+    let sy = if owner_h > 0 {
+        owner_h as f32 / container.height
+    } else {
+        scale
+    };
+    let mut left = (rect.x * sx).round() as i32;
+    let mut top = (rect.y * sy).round() as i32;
+    let mut right = ((rect.x + rect.width) * sx).round() as i32;
+    let mut bottom = ((rect.y + rect.height) * sy).round() as i32;
+    if rect.x <= 1e-3 && left > 0 {
+        left = 0;
+    }
+    if rect.y <= 1e-3 && top > 0 {
+        top = 0;
+    }
+    if rect.x + rect.width >= container.width - 1e-3 && right < owner_w {
+        right = owner_w;
+    }
+    if rect.y + rect.height >= container.height - 1e-3 && bottom < owner_h {
+        bottom = owner_h;
+    }
+    PixelRect {
+        x: left,
+        y: top,
+        width: (right - left).max(0),
+        height: (bottom - top).max(0),
+    }
+}
+
 /// Computes the fitted child rectangle (in vp) for an `Image` with the given
 /// `ResizeMode` and `ObjectPosition`, returning `None` when natural or
 /// container dimensions are unavailable.
@@ -210,8 +364,8 @@ pub(crate) fn image_fit(
 #[cfg(test)]
 mod tests {
     use super::{
-        Rect, Size, WindowRect, full_window_matches, image_fit, local_point, page_point,
-        visual_insets, window_avoid_insets,
+        PixelRect, Rect, Size, WindowRect, clamp_border_radii, full_window_matches, image_fit,
+        local_point, page_point, snap_image_rect, snap_rect, visual_insets, window_avoid_insets,
     };
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
@@ -487,6 +641,174 @@ mod tests {
                 Size::new(0.0, 100.0)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn snap_rect_preserves_shared_edges_and_padding_insets_across_fractional_dpi() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for outer in [22.0_f32, 26.0, 27.0, 28.0, 34.0, 36.0, 112.0, 163.33] {
+                let parent = snap_rect(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: outer,
+                        height: outer,
+                    },
+                    scale,
+                );
+                let half = outer * 0.5;
+                let left_half = snap_rect(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: half,
+                        height: outer,
+                    },
+                    scale,
+                );
+                let right_half = snap_rect(
+                    Rect {
+                        x: half,
+                        y: 0.0,
+                        width: half,
+                        height: outer,
+                    },
+                    scale,
+                );
+                assert_eq!(left_half.x + left_half.width, right_half.x);
+                assert_eq!(right_half.x + right_half.width, parent.width);
+
+                // 1vp border padding box matches the snapped inner edge on both sides.
+                let padded = snap_rect(
+                    Rect {
+                        x: 1.0,
+                        y: 1.0,
+                        width: outer - 2.0,
+                        height: outer - 2.0,
+                    },
+                    scale,
+                );
+                let expected_right = ((outer - 1.0) * scale).round() as i32;
+                assert_eq!(padded.x, (1.0 * scale).round() as i32);
+                assert_eq!(padded.x + padded.width, expected_right);
+            }
+        }
+    }
+
+    #[test]
+    fn snap_image_rect_covers_container_without_edge_gaps_across_aspect_ratios_and_dpi() {
+        use nsh_core::{ObjectPosition, Points, ResizeMode, Size as CoreSize};
+
+        let aspect_cases = [
+            CoreSize::new(Points(400.0), Points(400.0)), // 1:1 square
+            CoreSize::new(Points(1280.0), Points(720.0)), // 16:9 landscape
+            CoreSize::new(Points(750.0), Points(1000.0)), // 3:4 portrait
+            CoreSize::new(Points(205.0), Points(200.0)), // near-square 1.025:1
+        ];
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for origin_x in [0.0_f32, 0.35, 0.7] {
+                for box_side in [22.0_f32, 26.0, 28.0, 34.0, 36.0, 112.0, 155.6] {
+                    let owner = snap_rect(
+                        Rect {
+                            x: origin_x,
+                            y: origin_x,
+                            width: box_side,
+                            height: box_side,
+                        },
+                        scale,
+                    );
+                    let container = Size::new(box_side, box_side);
+
+                    // Pre-decode (fitted = None) matches owner pixel box 1:1.
+                    assert_eq!(
+                        snap_image_rect(None, container, (owner.width, owner.height), scale),
+                        PixelRect {
+                            x: 0,
+                            y: 0,
+                            width: owner.width,
+                            height: owner.height,
+                        }
+                    );
+
+                    for natural in aspect_cases {
+                        let fitted = image_fit(
+                            ResizeMode::Cover,
+                            ObjectPosition::default(),
+                            Some(natural),
+                            container,
+                        );
+                        let px =
+                            snap_image_rect(fitted, container, (owner.width, owner.height), scale);
+                        assert!(
+                            px.x <= 0 && px.x + px.width >= owner.width,
+                            "cover width gap at scale={scale} box={box_side} origin={origin_x}: {px:?} vs owner {owner:?}"
+                        );
+                        assert!(
+                            px.y <= 0 && px.y + px.height >= owner.height,
+                            "cover height gap at scale={scale} box={box_side} origin={origin_x}: {px:?} vs owner {owner:?}"
+                        );
+                        if (natural.width.0 - natural.height.0).abs() < f32::EPSILON {
+                            assert_eq!(
+                                px,
+                                PixelRect {
+                                    x: 0,
+                                    y: 0,
+                                    width: owner.width,
+                                    height: owner.height,
+                                }
+                            );
+                        }
+                    }
+
+                    // Contain keeps letterboxed axis strictly inside [0..owner].
+                    let contain = image_fit(
+                        ResizeMode::Contain,
+                        ObjectPosition::default(),
+                        Some(CoreSize::new(Points(1280.0), Points(720.0))),
+                        container,
+                    );
+                    let contain_px =
+                        snap_image_rect(contain, container, (owner.width, owner.height), scale);
+                    assert_eq!(contain_px.x, 0);
+                    assert_eq!(contain_px.width, owner.width);
+                    assert!(contain_px.y >= 0 && contain_px.y + contain_px.height <= owner.height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_border_radii_clamps_pill_values_and_preserves_smaller_corners() {
+        // Large pill values (`999.0`, `9999.0`) clamp to pixel-snapped half short side.
+        assert_eq!(
+            clamp_border_radii([9999.0; 4], Size::new(28.0, 28.0), Some((35, 35)), 1.25),
+            [14.0; 4]
+        );
+        // 26vp at 1.25x snaps to 33px -> snapped_half = 16.5 / 1.25 = 13.2vp.
+        assert_eq!(
+            clamp_border_radii([999.0; 4], Size::new(26.0, 26.0), Some((33, 33)), 1.25),
+            [13.2; 4]
+        );
+        // Rectangular pill clamps by the short axis (`32vp` -> `16vp`).
+        assert_eq!(
+            clamp_border_radii([9999.0; 4], Size::new(120.0, 32.0), Some((180, 48)), 1.5),
+            [16.0; 4]
+        );
+        // Radii smaller than `half` stay untouched; negative / NaN sanitize to 0.
+        assert_eq!(
+            clamp_border_radii(
+                [8.0, 12.0, -4.0, f32::NAN],
+                Size::new(40.0, 40.0),
+                Some((80, 80)),
+                2.0,
+            ),
+            [8.0, 12.0, 0.0, 0.0]
+        );
+        // Unmeasured 0x0 frame keeps positive explicit radii until laid out.
+        assert_eq!(
+            clamp_border_radii([999.0; 4], Size::new(0.0, 0.0), None, 1.5),
+            [999.0; 4]
         );
     }
 }
