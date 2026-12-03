@@ -117,6 +117,22 @@ pub(crate) fn full_window_matches(viewport_px: (f64, f64), window_px: (i32, i32)
         && (viewport_px.1 - f64::from(window_px.1)).abs() <= 2.0
 }
 
+/// Selects the active visual avoid-area rectangles from HarmonyOS's three
+/// visual avoid-area slots `[TYPE_SYSTEM, TYPE_CUTOUT, TYPE_NAVIGATION_INDICATOR]`.
+///
+/// On HarmonyOS, `TYPE_CUTOUT` (slot `1`) always reports `visible = false`
+/// because hardware cutouts are not toggleable system bars; non-empty cutout
+/// rectangles always indicate physical occlusion.
+pub(crate) fn window_visual_avoid_areas(
+    visual: [(bool, [WindowRect; 4]); 3],
+) -> impl Iterator<Item = [WindowRect; 4]> {
+    visual
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, (visible, _))| *idx == 1 || *visible)
+        .map(|(_, (_, rects))| rects)
+}
+
 /// Safe-area insets `[top, right, bottom, left]` and keyboard overlap in vp
 /// for `viewport` against the host window's visual and keyboard avoid areas.
 pub(crate) fn window_avoid_insets(
@@ -130,6 +146,40 @@ pub(crate) fn window_avoid_insets(
         .and_then(|rect| viewport.intersection(rect))
         .map_or(0.0, |area| area.height / scale);
     (insets, keyboard)
+}
+
+/// Surface-relative reserved regions `(is_division, x, y, width, height)` in vp
+/// computed from window-space display cutouts (`Occlusion`) and fold creases (`Division`).
+pub(crate) fn window_reserved_regions(
+    viewport: WindowRect,
+    scale: f64,
+    cutout: Option<[WindowRect; 4]>,
+    creases: &[WindowRect],
+) -> Vec<(bool, f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    if !(scale.is_finite() && scale > 0.0) {
+        return out;
+    }
+    let mut push = |is_division: bool, rect: WindowRect| {
+        if let Some(overlap) = viewport.intersection(rect) {
+            let x = (overlap.x - viewport.x) / scale;
+            let y = (overlap.y - viewport.y) / scale;
+            let width = overlap.width / scale;
+            let height = overlap.height / scale;
+            if width > 0.0 && height > 0.0 {
+                out.push((is_division, x, y, width, height));
+            }
+        }
+    };
+    if let Some(rects) = cutout {
+        for rect in rects {
+            push(false, rect);
+        }
+    }
+    for &rect in creases {
+        push(true, rect);
+    }
+    out
 }
 
 /// Projects a local point through the same matrix used for input picking.
@@ -366,6 +416,7 @@ mod tests {
     use super::{
         PixelRect, Rect, Size, WindowRect, clamp_border_radii, full_window_matches, image_fit,
         local_point, page_point, snap_image_rect, snap_rect, visual_insets, window_avoid_insets,
+        window_reserved_regions, window_visual_avoid_areas,
     };
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
@@ -810,5 +861,118 @@ mod tests {
             clamp_border_radii([999.0; 4], Size::new(0.0, 0.0), None, 1.5),
             [999.0; 4]
         );
+    }
+
+    #[test]
+    fn window_reserved_regions_clips_cutouts_and_fold_creases_to_surface_vp() {
+        let viewport = WindowRect {
+            x: 100.0,
+            y: 50.0,
+            width: 800.0,
+            height: 1600.0,
+        };
+        let cutout = [
+            WindowRect {
+                x: 420.0,
+                y: 0.0,
+                width: 160.0,
+                height: 90.0,
+            },
+            WindowRect::default(),
+            WindowRect::default(),
+            WindowRect::default(),
+        ];
+        let creases = [
+            WindowRect {
+                x: 0.0,
+                y: 800.0,
+                width: 1000.0,
+                height: 40.0,
+            },
+            // Outside viewport: omitted.
+            WindowRect {
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 40.0,
+            },
+        ];
+        let regions = window_reserved_regions(viewport, 2.0, Some(cutout), &creases);
+        assert_eq!(
+            regions,
+            vec![
+                // Cutout overlapped [420..580, 50..90] -> surface vp [160, 0, 80, 20].
+                (false, 160.0, 0.0, 80.0, 20.0),
+                // Fold crease overlapped [100..900, 800..840] -> surface vp [0, 375, 400, 20].
+                (true, 0.0, 375.0, 400.0, 20.0),
+            ]
+        );
+        assert!(window_reserved_regions(viewport, 0.0, Some(cutout), &creases).is_empty());
+    }
+
+    #[test]
+    fn window_visual_avoid_areas_includes_cutout_even_when_visible_is_false() {
+        let viewport = WindowRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1260.0,
+            height: 2720.0,
+        };
+        let cutout_rect = WindowRect {
+            x: 420.0,
+            y: 28.0,
+            width: 420.0,
+            height: 76.0,
+        };
+        let hidden_system_bar = WindowRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1260.0,
+            height: 120.0,
+        };
+        let nav_bar = WindowRect {
+            x: 0.0,
+            y: 2630.0,
+            width: 1260.0,
+            height: 90.0,
+        };
+        let visual = [
+            // TYPE_SYSTEM hidden -> excluded
+            (
+                false,
+                [
+                    hidden_system_bar,
+                    WindowRect::default(),
+                    WindowRect::default(),
+                    WindowRect::default(),
+                ],
+            ),
+            // TYPE_CUTOUT reports visible=false on HarmonyOS -> must still be included
+            (
+                false,
+                [
+                    cutout_rect,
+                    WindowRect::default(),
+                    WindowRect::default(),
+                    WindowRect::default(),
+                ],
+            ),
+            // TYPE_NAVIGATION_INDICATOR visible -> included
+            (
+                true,
+                [
+                    WindowRect::default(),
+                    WindowRect::default(),
+                    nav_bar,
+                    WindowRect::default(),
+                ],
+            ),
+        ];
+        let ([top, right, bottom, left], kb) =
+            window_avoid_insets(viewport, 2.0, window_visual_avoid_areas(visual), None);
+        assert_eq!([top, right, bottom, left], [52.0, 0.0, 45.0, 0.0]);
+        assert_eq!(kb, 0.0);
+        let regions = window_reserved_regions(viewport, 2.0, Some(visual[1].1), &[]);
+        assert_eq!(regions, vec![(false, 210.0, 14.0, 210.0, 38.0)]);
     }
 }

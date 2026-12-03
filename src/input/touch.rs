@@ -19,8 +19,12 @@ struct Finger {
 struct KeyboardTap {
     finger: u32,
     start: (f32, f32),
+    started_at: f64,
     input: Weak<Node>,
+    consumes: bool,
+    suppressed: Vec<nsh_core::NodeId>,
 }
+const KEYBOARD_TAP_HOLD_MS: f64 = 400.0;
 struct LastTap {
     time_ms: f64,
     window: (f32, f32),
@@ -124,6 +128,7 @@ pub(crate) struct Touches {
     modifiers: nsh_core::keymap::Modifiers,
     keyboard_tap: Option<KeyboardTap>,
     suppressed_presses: Vec<nsh_core::NodeId>,
+    suppressed_keyboard_presses: Vec<nsh_core::NodeId>,
     back: Option<BackSwipe>,
     primary: Option<u32>,
     selection: Option<SelectionDrag>,
@@ -239,6 +244,7 @@ impl Touches {
         }
         self.keyboard_tap = None;
         self.suppressed_presses.clear();
+        self.suppressed_keyboard_presses.clear();
         if !self.fingers.is_empty() {
             let points = self
                 .fingers
@@ -283,6 +289,7 @@ impl Touches {
             self.keyboard_tap = None;
             if count == 1 {
                 self.suppressed_presses.clear();
+                self.suppressed_keyboard_presses.clear();
             }
         }
         let changed = if matches!(phase, TouchPhase::Start | TouchPhase::End) {
@@ -347,15 +354,19 @@ impl Touches {
                 let Some(node) = hit(root, local, &nsh_core::Matrix::IDENTITY)? else {
                     continue;
                 };
-                let consumes = count == 1 && self.start_keyboard_tap(&surface, &node, id, page);
+                if count == 1 {
+                    self.start_keyboard_tap(&surface, &node, id, page);
+                }
                 let mut parent = Some(node.clone());
                 let mut path = Vec::new();
                 let mut pans = Vec::new();
                 let mut tracker_candidates = Vec::new();
                 let sf = surface.frame.get();
                 while let Some(node) = parent {
-                    if consumes {
-                        self.suppressed_presses.push(node.id);
+                    if let Some(tap) = self.keyboard_tap.as_mut()
+                        && tap.consumes
+                    {
+                        tap.suppressed.push(node.id);
                     }
                     if node.interaction.mask().contains(EventKind::Touch) {
                         path.push(node.id);
@@ -377,11 +388,9 @@ impl Touches {
                     }
                     parent = node.parent_node.borrow().upgrade();
                 }
-                if !consumes {
-                    self.pan_tracker
-                        .down(id, page, (sf.width, sf.height), tracker_candidates);
-                }
-                if !path.is_empty() && !consumes {
+                self.pan_tracker
+                    .down(id, page, (sf.width, sf.height), tracker_candidates);
+                if !path.is_empty() {
                     self.fingers.push(Finger {
                         point: TouchPoint {
                             id,
@@ -403,6 +412,11 @@ impl Touches {
                                 UIInputToolType::Pen => PointerType::Pen,
                                 _ => PointerType::Touch,
                             },
+                            coalesced: Vec::new(),
+                            // HarmonyOS ArkUI C-API does not yet expose stylus eraser tool type
+                            // or barrel button state on touch pointer events.
+                            eraser: false,
+                            barrel: false,
                         },
                         node: Rc::downgrade(&node),
                         pans,
@@ -419,6 +433,7 @@ impl Touches {
                 self.keyboard_tap = None;
             }
             if let Some(finger) = self.fingers.iter_mut().find(|f| f.point.id == id) {
+                finger.point.coalesced.clear();
                 let down_pressure = TouchPoint::default_pressure(
                     phase,
                     changed == Some(id) || phase == TouchPhase::Cancel,
@@ -443,21 +458,75 @@ impl Touches {
                     finger.point.location =
                         nsh_core::Point::new(nsh_core::Points(x), nsh_core::Points(y));
                 }
+                if phase == TouchPhase::Move {
+                    let history_size = input.pointer_history_size().min(128);
+                    for h in 0..history_size {
+                        let h_count = input.pointer_history_pointer_count(h).min(32);
+                        let h_idx = if i < h_count
+                            && input.pointer_history_pointer_id(i, h) as u32 == id
+                        {
+                            Some(i)
+                        } else {
+                            (0..h_count)
+                                .find(|&idx| input.pointer_history_pointer_id(idx, h) as u32 == id)
+                        };
+                        let Some(h_idx) = h_idx else {
+                            continue;
+                        };
+                        let h_page = nsh_core::Point::new(
+                            nsh_core::Points(
+                                input.pointer_history_window_x(h_idx, h) - origin.x as f32 / scale,
+                            ),
+                            nsh_core::Points(
+                                input.pointer_history_window_y(h_idx, h) - origin.y as f32 / scale,
+                            ),
+                        );
+                        let h_measured = input.pointer_history_pressure(h_idx, h);
+                        let h_pressure = if h_measured.is_finite() && h_measured > 0.0 {
+                            h_measured.min(1.0)
+                        } else {
+                            0.5
+                        };
+                        let (h_tilt_x, h_tilt_y) = if finger.point.pointer_type == PointerType::Pen
+                        {
+                            (
+                                input.pointer_history_tilt_x(h_idx, h).clamp(-90.0, 90.0),
+                                input.pointer_history_tilt_y(h_idx, h).clamp(-90.0, 90.0),
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let h_time = input.pointer_history_event_time(h) as f64 / 1_000_000.0;
+                        finger
+                            .point
+                            .push_coalesced(h_page, h_pressure, h_tilt_x, h_tilt_y, h_time);
+                    }
+                }
             }
         }
         if phase == TouchPhase::Cancel {
             self.keyboard_tap = None;
         }
+        let mut keyboard_dismissed_tap = false;
         if phase == TouchPhase::End
             && self
                 .keyboard_tap
                 .as_ref()
                 .is_some_and(|tap| Some(tap.finger) == changed)
             && let Some(tap) = self.keyboard_tap.take()
-            && let Some(node) = tap.input.upgrade()
-            && let Some(input) = node.input.borrow().as_ref()
         {
-            input.focus(false)?;
+            let elapsed = self.timestamp - tap.started_at;
+            if elapsed < KEYBOARD_TAP_HOLD_MS {
+                if let Some(node) = tap.input.upgrade()
+                    && let Some(input) = node.input.borrow().as_ref()
+                {
+                    input.focus(false)?;
+                }
+                if tap.consumes {
+                    self.suppressed_keyboard_presses = tap.suppressed;
+                    keyboard_dismissed_tap = true;
+                }
+            }
         }
         let mut activated = None;
         for finger in &mut self.fingers {
@@ -492,11 +561,16 @@ impl Touches {
             }
         }
         if !self.fingers.is_empty() {
+            let dispatch_phase = if keyboard_dismissed_tap {
+                TouchPhase::Cancel
+            } else {
+                phase
+            };
             root.control.dispatch_event(
                 nsh_core::ROOT_ID,
                 EventKind::Touch,
                 EventPayload::Touch(Box::new(TouchEvent {
-                    phase,
+                    phase: dispatch_phase,
                     timestamp: self.timestamp,
                     modifiers: self.modifiers,
                     points: self.fingers.iter().map(|f| f.point.clone()).collect(),
@@ -523,6 +597,18 @@ impl Touches {
     }
     pub(crate) fn press_allowed(&self, id: nsh_core::NodeId) -> bool {
         !self.suppressed_presses.contains(&id)
+            && !self.suppressed_keyboard_presses.contains(&id)
+            && !self
+                .keyboard_tap
+                .as_ref()
+                .is_some_and(|tap| tap.consumes && tap.suppressed.contains(&id))
+    }
+    pub(crate) fn long_press_allowed(&self, id: nsh_core::NodeId) -> bool {
+        !self.suppressed_presses.contains(&id)
+    }
+    pub(crate) fn cancel_keyboard_tap(&mut self) {
+        self.keyboard_tap = None;
+        self.suppressed_keyboard_presses.clear();
     }
     pub(crate) fn start_window_resize(
         &mut self,
@@ -600,6 +686,7 @@ impl Touches {
                     let min_h = main.min_size.map_or(1.0, |s| s.height.0.max(1.0));
                     let max_w = main.max_size.map(|s| s.width.0);
                     let max_h = main.max_size.map(|s| s.height.0);
+                    let aspect_ratio = main.aspect_ratio;
                     drop(main);
                     let (next_origin, next_size) = crate::services::desktop::apply_resize_delta(
                         resize.edge,
@@ -609,6 +696,7 @@ impl Touches {
                         total_dy,
                         (min_w, min_h),
                         (max_w, max_h),
+                        aspect_ratio,
                     );
                     let frame = nsh_core::desktop::WindowFrame {
                         x: Some(nsh_core::Points(next_origin.0)),
@@ -727,6 +815,7 @@ impl Touches {
                         .map(|mut f| {
                             f.point.changed = true;
                             f.point.pressure = 0.0;
+                            f.point.coalesced.clear();
                             f.point
                         })
                         .collect(),
@@ -923,7 +1012,9 @@ impl Touches {
         let Some(pointer) = drag.pointer else {
             return Ok(false);
         };
-        let mut parent = owner.parent_node.borrow().upgrade();
+        let mut parent = owner
+            .selection_focus_node()?
+            .or_else(|| owner.parent_node.borrow().upgrade());
         let mut scrolling = false;
         while let Some(node) = parent {
             if let Some(scroll) = node.scroll.borrow().as_ref()
@@ -1045,6 +1136,7 @@ impl Touches {
                                     let mut point = finger.point.clone();
                                     point.changed = true;
                                     point.pressure = 0.0;
+                                    point.coalesced.clear();
                                     point
                                 })
                                 .collect(),
@@ -1134,12 +1226,17 @@ impl Touches {
         else {
             return false;
         };
+        let consumes =
+            policy == Some(KeyboardTaps::Never) && root.platform.get().keyboard_height.0 > 0.0;
         self.keyboard_tap = Some(KeyboardTap {
             finger,
             start,
+            started_at: self.timestamp,
             input: Rc::downgrade(&input),
+            consumes,
+            suppressed: Vec::new(),
         });
-        policy == Some(KeyboardTaps::Never) && root.platform.get().keyboard_height.0 > 0.0
+        consumes
     }
 }
 fn find(root: &Rc<Node>, id: nsh_core::NodeId) -> Option<Rc<Node>> {
@@ -1162,6 +1259,200 @@ fn block(node: &Rc<Node>, blocked: bool) -> Result<()> {
     }
     Ok(())
 }
+fn window_root_pointer_events(node: &Node) -> Option<nsh_core::desktop::WindowPointerEvents> {
+    if node.id == nsh_core::ROOT_ID {
+        return Some(node.main_window.borrow().pointer_events);
+    }
+    let modal = node.modal.borrow();
+    let modal = modal.as_ref()?;
+    if modal.is_main_window_host() {
+        Some(node.main_window.borrow().pointer_events)
+    } else if modal.is_desktop_window() {
+        Some(modal.desktop_pointer_events())
+    } else {
+        None
+    }
+}
+
+/// Rectangles in `root`'s vp coordinates that receive pointer input for a
+/// `"box-none"` desktop window (matching Linux `input::pointer_rects`).
+pub(crate) fn pointer_rects(root: &Rc<Node>) -> Result<Vec<crate::services::desktop::WireBounds>> {
+    use crate::render::geometry::{Rect, page_point};
+
+    fn intersect(a: Rect, b: Option<Rect>) -> Option<Rect> {
+        let Some(b) = b else {
+            return (a.width > 0.0 && a.height > 0.0).then_some(a);
+        };
+        let x = a.x.max(b.x);
+        let y = a.y.max(b.y);
+        let r = (a.x + a.width).min(b.x + b.width);
+        let bot = (a.y + a.height).min(b.y + b.height);
+        (r > x && bot > y).then_some(Rect {
+            x,
+            y,
+            width: r - x,
+            height: bot - y,
+        })
+    }
+
+    fn union(a: Rect, b: Rect) -> Rect {
+        let x = a.x.min(b.x);
+        let y = a.y.min(b.y);
+        let r = (a.x + a.width).max(b.x + b.width);
+        let bot = (a.y + a.height).max(b.y + b.height);
+        Rect {
+            x,
+            y,
+            width: (r - x).max(0.0),
+            height: (bot - y).max(0.0),
+        }
+    }
+
+    fn mapped_rect(matrix: &nsh_core::Matrix, r: Rect) -> Option<Rect> {
+        let corners = [
+            page_point(&matrix.0, (r.x, r.y))?,
+            page_point(&matrix.0, (r.x + r.width, r.y))?,
+            page_point(&matrix.0, (r.x, r.y + r.height))?,
+            page_point(&matrix.0, (r.x + r.width, r.y + r.height))?,
+        ];
+        let min_x = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let min_y = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let max_x = corners
+            .iter()
+            .map(|p| p.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = corners
+            .iter()
+            .map(|p| p.1)
+            .fold(f32::NEG_INFINITY, f32::max);
+        (max_x > min_x && max_y > min_y).then_some(Rect {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        })
+    }
+
+    fn collect(
+        node: &Rc<Node>,
+        root: &Rc<Node>,
+        world: &nsh_core::Matrix,
+        mut limit: Option<Rect>,
+        out: &mut Vec<crate::services::desktop::WireBounds>,
+    ) -> Result<()> {
+        if !node.input_visible() {
+            return Ok(());
+        }
+        let pointer = node.interaction.pointer_events();
+        if pointer == PointerEvents::None {
+            return Ok(());
+        }
+        let frame = node.frame.get();
+        let slop = node.interaction.hit_slop();
+        let slopped = Rect {
+            x: -slop.left.0,
+            y: -slop.top.0,
+            width: frame.width + slop.left.0 + slop.right.0,
+            height: frame.height + slop.top.0 + slop.bottom.0,
+        };
+        if let Some(clip) = node.style.borrow().clip_path() {
+            let size = nsh_core::geometry::size(
+                nsh_core::Points(frame.width),
+                nsh_core::Points(frame.height),
+            );
+            let b = clip.resolve(size).0;
+            let Some(mapped) = mapped_rect(world, Rect::from(b)) else {
+                return Ok(());
+            };
+            match intersect(mapped, limit) {
+                Some(next) => limit = Some(next),
+                None => return Ok(()),
+            }
+        }
+        let is_window_root = node.id == root.id
+            || node
+                .modal
+                .borrow()
+                .as_ref()
+                .is_some_and(|m| m.is_main_window_host());
+        if !is_window_root
+            && pointer != PointerEvents::BoxNone
+            && let Some(mapped) = mapped_rect(world, slopped)
+            && let Some(clipped) = intersect(mapped, limit)
+        {
+            out.push(crate::services::desktop::WireBounds {
+                x: clipped.x,
+                y: clipped.y,
+                width: clipped.width,
+                height: clipped.height,
+            });
+        }
+        if pointer == PointerEvents::BoxOnly {
+            return Ok(());
+        }
+        let child_box = if node.clips_children() {
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: frame.width,
+                height: frame.height,
+            })
+        } else if nsh_core::input::laid_out(node.kind, node.id) {
+            Some(match node.overflow.get() {
+                Some(overflow) => union(slopped, overflow),
+                None => slopped,
+            })
+        } else {
+            None
+        };
+        if let Some(child_box) = child_box {
+            let Some(mapped) = mapped_rect(world, child_box) else {
+                return Ok(());
+            };
+            match intersect(mapped, limit) {
+                Some(next) => limit = Some(next),
+                None => return Ok(()),
+            }
+        }
+        let plane = node.input_children_transform()?;
+        for child in node
+            .children
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|child| {
+                child.kind != nsh_core::ViewKind::Modal
+                    || child
+                        .modal
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|modal| modal.is_main_window_host())
+            })
+        {
+            let matrix = child.input_in_plane(&plane)?.mul(world);
+            collect(&child, root, &matrix, limit, out)?;
+        }
+        Ok(())
+    }
+
+    let frame = root.frame.get();
+    let root_limit = (frame.width > 0.0 && frame.height > 0.0).then_some(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: frame.width,
+        height: frame.height,
+    });
+    let mut out = Vec::new();
+    collect(
+        root,
+        root,
+        &nsh_core::Matrix::IDENTITY,
+        root_limit,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
 pub(crate) fn hit_app(root: &Rc<Node>, point: (f32, f32)) -> Result<bool> {
     Ok(hit(root, point, &nsh_core::Matrix::IDENTITY)?
         .is_some_and(|node| node.id != nsh_core::ROOT_ID))
@@ -1174,7 +1465,16 @@ pub(crate) fn hit(
     if !root.input_visible() {
         return Ok(None);
     }
-    let pointer = root.interaction.pointer_events();
+    let window_pe = window_root_pointer_events(root);
+    if window_pe == Some(nsh_core::desktop::WindowPointerEvents::None) {
+        return Ok(None);
+    }
+    let mut pointer = root.interaction.pointer_events();
+    if window_pe == Some(nsh_core::desktop::WindowPointerEvents::BoxNone)
+        && pointer == PointerEvents::Auto
+    {
+        pointer = PointerEvents::BoxNone;
+    }
     if pointer == PointerEvents::None {
         return Ok(None);
     }

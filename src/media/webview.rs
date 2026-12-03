@@ -12,8 +12,14 @@ use std::{
 use nsh_core::{Command, EventKind, EventPayload, PayloadValue, WebProps, WebSource};
 use nsh_engine::{Access, EngineControl};
 use ohos_arkui_binding::{
-    component::{attribute::ArkUICommonAttribute, built_in_component::Custom},
-    types::advanced::{LengthMetricUnit, NodeDirtyFlag},
+    component::{
+        attribute::{ArkUICommonAttribute, ArkUIEvent},
+        built_in_component::Custom,
+    },
+    types::{
+        advanced::{LengthMetricUnit, NodeDirtyFlag},
+        event::NodeEventType,
+    },
 };
 use ohos_web_binding::{
     ArkWebResponse, CustomProtocol, CustomProtocolHandler, CustomProtocolOption, ResourceHandle,
@@ -174,6 +180,7 @@ struct Route {
     dispatcher: std::sync::Weak<Dispatcher>,
     access: Arc<Access>,
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
+    allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
     assets: Arc<dyn StreamAssets>,
     host: Arc<Services>,
     url_schemes: Vec<nsh_core::web_resource::WebUrlScheme>,
@@ -337,6 +344,27 @@ pub(crate) struct WebView {
     closed: Cell<bool>,
 }
 
+fn webview_blocks_keyboard_tap(owner: &Node) -> bool {
+    if owner.platform.get().keyboard_height.0 <= 0.0 {
+        return false;
+    }
+    let has_focused_input = owner
+        .dispatcher
+        .upgrade()
+        .is_some_and(|route| route.keyboard.lock().unwrap().input.is_some());
+    if !has_focused_input {
+        return false;
+    }
+    let mut parent = owner.parent_node.borrow().upgrade();
+    while let Some(node) = parent {
+        if let Some(scroll) = node.scroll.borrow().as_ref() {
+            return scroll.keyboard_taps() == nsh_core::KeyboardTaps::Never;
+        }
+        parent = node.parent_node.borrow().upgrade();
+    }
+    false
+}
+
 impl WebView {
     pub(crate) fn new(node: Weak<Node>) -> Result<Self> {
         let owner = node.upgrade().ok_or(Error::InvalidNode(0))?;
@@ -344,6 +372,24 @@ impl WebView {
         native
             .borrow()
             .set_length_metric_unit(LengthMetricUnit::Vp)?;
+        {
+            let weak = node.clone();
+            native
+                .borrow_mut()
+                .on_event(NodeEventType::OnTouchIntercept, move |event| {
+                    let Some(owner) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(input) = event.input_event() else {
+                        return;
+                    };
+                    if webview_blocks_keyboard_tap(&owner) {
+                        let _ = input.pointer_set_intercept_hit_test_mode(
+                            ohos_arkui_binding::arkui_input_binding::HitTest::BlockDescendants,
+                        );
+                    }
+                });
+        }
         owner.native.borrow_mut().insert_child(native.clone(), 0)?;
         let evaluations = {
             let control = owner.control.clone();
@@ -367,6 +413,7 @@ impl WebView {
                 dispatcher: owner.dispatcher.clone(),
                 access: owner.access.clone(),
                 allow_origin: RefCell::new(None),
+                allow_navigation: RefCell::new(None),
                 assets: owner.assets.clone(),
                 host: owner.host.clone(),
                 url_schemes: Vec::new(),
@@ -455,10 +502,12 @@ impl WebView {
         }
         let defer_downloads = props.defer_downloads;
         let allow_origin = props.allow_origin.clone();
+        let allow_navigation = props.allow_navigation.clone();
         *self.props.borrow_mut() = Some(props);
         if let Some(route) = self.route_ref.borrow().as_ref() {
             route.defer_downloads.set(defer_downloads);
             *route.allow_origin.borrow_mut() = allow_origin;
+            *route.allow_navigation.borrow_mut() = allow_navigation;
         }
         if let Some(node) = self.node.upgrade() {
             self.sync(&node)?;
@@ -613,18 +662,26 @@ impl WebView {
                 return Ok(());
             }
             Command::Load(load) => {
-                let (schemes, allow_origin) = self
+                let (schemes, allow_origin, allow_navigation) = self
                     .props
                     .borrow()
                     .as_ref()
-                    .map(|p| (p.url_schemes.clone(), p.allow_origin.clone()))
+                    .map(|p| {
+                        (
+                            p.url_schemes.clone(),
+                            p.allow_origin.clone(),
+                            p.allow_navigation.clone(),
+                        )
+                    })
                     .unwrap_or_default();
                 if !node.access.allows_webviews()
                     || (!load.src.starts_with("asset:/")
                         && !has_custom_scheme(&load.src, &schemes)
-                        && !node
-                            .access
-                            .allows_webview_with(&load.src, allow_origin.as_ref()))
+                        && !node.access.allows_webview_in(
+                            &load.src,
+                            allow_origin.as_ref(),
+                            allow_navigation.as_ref(),
+                        ))
                 {
                     node.control.dispatch_event(
                         node.id,
@@ -749,7 +806,7 @@ impl WebView {
         self.evaluations.navigated();
         let attachment = NativeAttachment::new(&self.native)?;
         let id = attachment.id();
-        let (url_schemes, defer_downloads, allow_origin) = self
+        let (url_schemes, defer_downloads, allow_origin, allow_navigation) = self
             .props
             .borrow()
             .as_ref()
@@ -758,6 +815,7 @@ impl WebView {
                     p.url_schemes.clone(),
                     p.defer_downloads,
                     p.allow_origin.clone(),
+                    p.allow_navigation.clone(),
                 )
             })
             .unwrap_or_default();
@@ -766,6 +824,7 @@ impl WebView {
             dispatcher: node.dispatcher.clone(),
             access: node.access.clone(),
             allow_origin: RefCell::new(allow_origin),
+            allow_navigation: RefCell::new(allow_navigation),
             assets: node.assets.clone(),
             host: node.host.clone(),
             url_schemes,
@@ -814,9 +873,11 @@ impl WebView {
                 WebSource::Uri(uri)
                     if !uri.starts_with("asset:/")
                         && !has_custom_scheme(uri, &props.url_schemes)
-                        && !node
-                            .access
-                            .allows_webview_with(uri, props.allow_origin.as_ref())
+                        && !node.access.allows_webview_in(
+                            uri,
+                            props.allow_origin.as_ref(),
+                            props.allow_navigation.as_ref(),
+                        )
             )
         {
             node.control.dispatch_event(
@@ -1232,6 +1293,7 @@ pub(crate) fn on_navigate(target_id: u32, url: &str) -> napi_ohos::Result<bool> 
             url,
             &route.url_schemes,
             route.allow_origin.borrow().as_ref(),
+            route.allow_navigation.borrow().as_ref(),
         );
         if !allowed {
             node.control.dispatch_event(
@@ -1676,6 +1738,7 @@ fn allows_navigation(
     url: &str,
     schemes: &[nsh_core::web_resource::WebUrlScheme],
     allow_origin: Option<&nsh_core::access::WebOrigin>,
+    allow_navigation: Option<&nsh_core::access::WebHosts>,
 ) -> bool {
     // ArkWeb represents loadData's already-authorized inline HTML as a data
     // URL in onLoadIntercept. It is not an additional network capability.
@@ -1685,7 +1748,7 @@ fn allows_navigation(
             || url.starts_with("data:text/html;")
             || url.starts_with("nsh-asset://app/")
             || has_custom_scheme(url, schemes)))
-        || access.allows_webview_with(url, allow_origin)
+        || access.allows_webview_in(url, allow_origin, allow_navigation)
 }
 
 #[cfg(test)]

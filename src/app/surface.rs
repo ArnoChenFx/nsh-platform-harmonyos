@@ -420,8 +420,15 @@ impl State {
                         TestStep::Scene {
                             query: SceneQuery::Viewport,
                         } => {
-                            let size = self.logical_size().map_err(|e| e.to_string())?;
-                            Ok(serde_json::json!([size.width, size.height]))
+                            if let Some(runtime) = self.phase.runtime()
+                                && let Ok(value @ serde_json::Value::Array(_)) =
+                                    runtime.test_query(SceneQuery::Viewport)
+                            {
+                                Ok(value)
+                            } else {
+                                let size = self.logical_size().map_err(|e| e.to_string())?;
+                                Ok(serde_json::json!([size.width, size.height]))
+                            }
                         }
                         TestStep::Scene { query } => self
                             .phase
@@ -543,8 +550,10 @@ impl State {
                 source_map,
                 capabilities,
                 app_id,
+                url_schemes,
                 window,
                 application,
+                limits,
                 ..
             } => {
                 let bundle = crate::app::dev::Session::bundle(
@@ -553,11 +562,20 @@ impl State {
                     source_map,
                     capabilities,
                     app_id,
+                    url_schemes,
                     window,
                     application,
                 )?;
+                let parsed_limits = match nsh_core::js::Limits::development(limits.as_deref()) {
+                    Ok(limits) => Some(limits),
+                    Err(message) => {
+                        self.errors.report(format!("Invalid limits: {message}"));
+                        return Ok(());
+                    }
+                };
                 let dev = self.dev.as_mut().unwrap();
                 dev.latest = Some(((session, version), bundle.clone()));
+                dev.limits = parsed_limits;
                 if dev.running == Some((session, version)) {
                     return Ok(());
                 }
@@ -566,6 +584,7 @@ impl State {
                 self.next_load()?;
                 self.accept_app(env, app)?;
             }
+            _ => {}
         }
         Ok(())
     }
@@ -2054,4 +2073,22 @@ pub fn init_logging() {
             log::set_max_level(log::LevelFilter::Info);
         }
     }
+    static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+    PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic>");
+            log::error!("OHOS Rust panic at {loc}: {msg}");
+            prev(info);
+        }));
+    });
 }
